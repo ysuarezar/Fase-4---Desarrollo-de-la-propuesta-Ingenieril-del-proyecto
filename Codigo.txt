@@ -1,0 +1,424 @@
+# ============================================================
+# ===============  PROYECTO RETAIL FOOD WASTE  ================
+#   BACKEND (FASTAPI) + FRONTEND BÁSICO + MODELO ML TRL5
+# ============================================================
+
+
+# ============================================================
+# ===============  requirements.txt  ==========================
+# ============================================================
+
+fastapi
+uvicorn
+sqlalchemy
+pydantic
+python-multipart
+scikit-learn
+pandas
+pydantic-settings
+
+
+# ============================================================
+# ===============  database.py  ===============================
+# ============================================================
+
+from sqlalchemy import create_engine
+from sqlalchemy.ext.declarative import declarative_base
+from sqlalchemy.orm import sessionmaker
+
+SQLALCHEMY_DATABASE_URL = "sqlite:///./retail_food_waste.db"
+
+engine = create_engine(
+    SQLALCHEMY_DATABASE_URL, connect_args={"check_same_thread": False}
+)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+Base = declarative_base()
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+# ============================================================
+# ===============  models.py  =================================
+# ============================================================
+
+from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Boolean
+from sqlalchemy.orm import relationship
+from datetime import datetime
+
+from .database import Base
+
+class Sensor(Base):
+    __tablename__ = "sensors"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String, index=True)
+    location = Column(String)
+    type = Column(String)
+    readings = relationship("Reading", back_populates="sensor")
+
+class Product(Base):
+    __tablename__ = "products"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String)
+    category = Column(String)
+    lot_code = Column(String)
+    expiration_date = Column(DateTime)
+    store = Column(String)
+    status = Column(String, default="OK")
+
+class Reading(Base):
+    __tablename__ = "readings"
+
+    id = Column(Integer, primary_key=True, index=True)
+    sensor_id = Column(Integer, ForeignKey("sensors.id"))
+    timestamp = Column(DateTime, default=datetime.utcnow)
+    temperature = Column(Float)
+    humidity = Column(Float)
+    weight = Column(Float)
+    product_id = Column(Integer, ForeignKey("products.id"))
+
+    sensor = relationship("Sensor", back_populates="readings")
+    product = relationship("Product")
+
+class Alert(Base):
+    __tablename__ = "alerts"
+
+    id = Column(Integer, primary_key=True, index=True)
+    level = Column(String)
+    message = Column(String)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    resolved = Column(Boolean, default=False)
+    product_id = Column(Integer, ForeignKey("products.id"))
+    sensor_id = Column(Integer, ForeignKey("sensors.id"))
+
+
+# ============================================================
+# ===============  schemas.py  ===============================
+# ============================================================
+
+from datetime import datetime
+from typing import Optional, List
+from pydantic import BaseModel
+
+class SensorBase(BaseModel):
+    name: str
+    location: Optional[str]
+    type: Optional[str]
+
+class SensorCreate(SensorBase):
+    pass
+
+class Sensor(SensorBase):
+    id: int
+    class Config:
+        from_attributes = True
+
+class ProductBase(BaseModel):
+    name: str
+    category: Optional[str]
+    lot_code: Optional[str]
+    expiration_date: datetime
+    store: Optional[str]
+
+class ProductCreate(ProductBase):
+    pass
+
+class Product(ProductBase):
+    id: int
+    status: str
+    class Config:
+        from_attributes = True
+
+class ReadingBase(BaseModel):
+    sensor_id: int
+    temperature: Optional[float]
+    humidity: Optional[float]
+    weight: Optional[float]
+    product_id: Optional[int]
+
+class ReadingCreate(ReadingBase):
+    pass
+
+class Reading(ReadingBase):
+    id: int
+    timestamp: datetime
+    class Config:
+        from_attributes = True
+
+class AlertBase(BaseModel):
+    level: str
+    message: str
+    product_id: Optional[int]
+    sensor_id: Optional[int]
+
+class Alert(AlertBase):
+    id: int
+    created_at: datetime
+    resolved: bool
+    class Config:
+        from_attributes = True
+
+class StatsResponse(BaseModel):
+    total_products: int
+    products_en_riesgo: int
+    products_no_apto: int
+    total_readings: int
+    avg_temperature: Optional[float]
+    avg_humidity: Optional[float]
+
+
+# ============================================================
+# ===============  crud.py  ==================================
+# ============================================================
+
+from sqlalchemy.orm import Session
+from datetime import datetime
+from . import models, schemas
+
+def create_sensor(db: Session, sensor: schemas.SensorCreate):
+    db_sensor = models.Sensor(**sensor.dict())
+    db.add(db_sensor)
+    db.commit()
+    db.refresh(db_sensor)
+    return db_sensor
+
+def get_sensors(db: Session):
+    return db.query(models.Sensor).all()
+
+def create_product(db: Session, product: schemas.ProductCreate):
+    db_product = models.Product(**product.dict(), status="OK")
+    db.add(db_product)
+    db.commit()
+    db.refresh(db_product)
+    return db_product
+
+def get_products(db: Session):
+    return db.query(models.Product).all()
+
+def update_product_status(db: Session, product_id: int, new_status: str):
+    prod = db.query(models.Product).filter(models.Product.id == product_id).first()
+    if not prod:
+        return None
+    prod.status = new_status
+    db.commit()
+    db.refresh(prod)
+    return prod
+
+def create_alert(db: Session, level, message, product_id=None, sensor_id=None):
+    alert = models.Alert(level=level, message=message, product_id=product_id, sensor_id=sensor_id)
+    db.add(alert)
+    db.commit()
+    db.refresh(alert)
+    return alert
+
+def create_reading(db: Session, reading: schemas.ReadingCreate):
+    db_reading = models.Reading(**reading.dict())
+    db.add(db_reading)
+    db.commit()
+    db.refresh(db_reading)
+
+    if reading.temperature and (reading.temperature < 0 or reading.temperature > 8):
+        create_alert(db, "ALTO", f"Temperatura fuera de rango: {reading.temperature}", reading.product_id, reading.sensor_id)
+
+    if reading.product_id:
+        prod = db.query(models.Product).filter(models.Product.id == reading.product_id).first()
+        if prod:
+            days = (prod.expiration_date - datetime.utcnow()).days
+            if days <= 2 and prod.status == "OK":
+                update_product_status(db, prod.id, "EN_RIESGO")
+                create_alert(db, "MEDIO", f"Producto cerca de vencerse ({days} días)", prod.id)
+            if days < 0:
+                update_product_status(db, prod.id, "NO_APTO")
+                create_alert(db, "ALTO", "Producto ya vencido", prod.id)
+
+    return db_reading
+
+def get_open_alerts(db: Session):
+    return db.query(models.Alert).filter(models.Alert.resolved == False).all()
+
+from sqlalchemy import func
+
+def get_stats(db: Session):
+    return schemas.StatsResponse(
+        total_products=db.query(models.Product).count(),
+        products_en_riesgo=db.query(models.Product).filter(models.Product.status=="EN_RIESGO").count(),
+        products_no_apto=db.query(models.Product).filter(models.Product.status=="NO_APTO").count(),
+        total_readings=db.query(models.Reading).count(),
+        avg_temperature=db.query(func.avg(models.Reading.temperature)).scalar(),
+        avg_humidity=db.query(func.avg(models.Reading.humidity)).scalar(),
+    )
+
+
+# ============================================================
+# ===============  ml.py  ====================================
+# ============================================================
+
+from sklearn.linear_model import LogisticRegression
+import numpy as np
+
+class SimpleExpiryModel:
+    def __init__(self):
+        X = np.array([[10,4],[5,6],[1,10],[0,12],[7,3]])
+        y = np.array([0,0,1,1,0])
+        self.model = LogisticRegression()
+        self.model.fit(X, y)
+
+    def predict_risk(self, days_to_exp, avg_temp):
+        return float(self.model.predict_proba([[days_to_exp, avg_temp]])[0][1])
+
+ml_model = SimpleExpiryModel()
+
+
+# ============================================================
+# ===============  main.py (API)  =============================
+# ============================================================
+
+from fastapi import FastAPI, Depends
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.orm import Session
+
+from .database import Base, engine, get_db
+from . import schemas, crud
+from .ml import ml_model
+
+Base.metadata.create_all(bind=engine)
+
+app = FastAPI(title="Food Waste Retail - API TRL5")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+@app.get("/")
+def root():
+    return {"message": "API Retail Food Waste funcionando"}
+
+@app.post("/sensors/", response_model=schemas.Sensor)
+def create_sensor(sensor: schemas.SensorCreate, db: Session = Depends(get_db)):
+    return crud.create_sensor(db, sensor)
+
+@app.get("/sensors/", response_model=list[schemas.Sensor])
+def get_sensors(db: Session = Depends(get_db)):
+    return crud.get_sensors(db)
+
+@app.post("/products/", response_model=schemas.Product)
+def create_product(product: schemas.ProductCreate, db: Session = Depends(get_db)):
+    return crud.create_product(db, product)
+
+@app.get("/products/", response_model=list[schemas.Product])
+def list_products(db: Session = Depends(get_db)):
+    return crud.get_products(db)
+
+@app.post("/readings/", response_model=schemas.Reading)
+def create_reading(reading: schemas.ReadingCreate, db: Session = Depends(get_db)):
+    return crud.create_reading(db, reading)
+
+@app.get("/alerts/", response_model=list[schemas.Alert])
+def get_alerts(db: Session = Depends(get_db)):
+    return crud.get_open_alerts(db)
+
+@app.get("/stats/", response_model=schemas.StatsResponse)
+def get_stats(db: Session = Depends(get_db)):
+    return crud.get_stats(db)
+
+@app.get("/ml/risk/")
+def predict_risk(days_to_exp: int, avg_temp: float):
+    return {"risk_probability": ml_model.predict_risk(days_to_exp, avg_temp)}
+
+
+# ============================================================
+# =============== FRONTEND index.html =========================
+# ============================================================
+
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<title>Dashboard Food Waste</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<h1>Dashboard - Gestión de Alimentos No Aptos</h1>
+
+<section>
+<h2>Estadísticas</h2>
+<div id="stats">Cargando…</div>
+</section>
+
+<section>
+<h2>Alertas</h2>
+<ul id="alerts"></ul>
+</section>
+
+<script src="app.js"></script>
+</body>
+</html>
+
+
+# ============================================================
+# ===============  app.js  ===================================
+# ============================================================
+
+const API = "http://127.0.0.1:8000";
+
+async function loadStats() {
+  const r = await fetch(`${API}/stats/`);
+  const d = await r.json();
+  document.getElementById("stats").innerHTML = `
+    <p>Total productos: <b>${d.total_products}</b></p>
+    <p>En riesgo: <b>${d.products_en_riesgo}</b></p>
+    <p>No aptos: <b>${d.products_no_apto}</b></p>
+    <p>Temperatura promedio: <b>${d.avg_temperature?.toFixed(2) ?? "N/A"} °C</b></p>
+  `;
+}
+
+async function loadAlerts() {
+  const r = await fetch(`${API}/alerts/`);
+  const a = await r.json();
+  const list = document.getElementById("alerts");
+
+  list.innerHTML = "";
+  if (a.length === 0) {
+    list.innerHTML = "<li>No hay alertas abiertas</li>";
+    return;
+  }
+  a.forEach(alert => {
+    const li = document.createElement("li");
+    li.textContent = `[${alert.level}] ${alert.message}`;
+    list.appendChild(li);
+  });
+}
+
+loadStats();
+loadAlerts();
+
+
+# ============================================================
+# ===============  styles.css  ===============================
+# ============================================================
+
+body {
+  font-family: Arial, sans-serif;
+  padding: 20px;
+  background: #f4f4f4;
+}
+section {
+  background: white;
+  padding: 20px;
+  border-radius: 8px;
+  margin-bottom: 20px;
+}
+h1, h2 {
+  color: #333;
+}
+
